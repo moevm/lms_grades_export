@@ -1,248 +1,205 @@
 #!/usr/bin/python3
 import datetime
-import json
-import re
+from decimal import Decimal, InvalidOperation
+from functools import partial
 
 import requests
 from bs4 import BeautifulSoup
-from pandas import DataFrame
+from exporters.moodle_activities import build_activity_table, resolve_activities
+from pandas import DataFrame, notna
 from utils.arg_parser import arg_parser_moodle
 from utils.gspread import write_data_to_table
-
-HEADERS = {"Content-Type": "charset=iso-8859"}
 
 
 class Main:
     args = None
-    skip_item_classes = {"category"}
-    item_class = "column-itemname"
-    level1_class = "level1"
 
     @staticmethod
-    def extract_grade_from_html(html_content):
-        if not html_content or html_content == "-":
-            return "-"
+    def grade_value(item, percentages=False):
+        """Сохранить точность отображения Moodle, передавая оценку числом."""
+        grade = item.get("graderaw")
+        if grade is None:
+            return 0.0 if item["itemtype"] == "course" else "-"
+        if not percentages and item.get("gradeformatted") is None:
+            return grade
+        formatted = item.get("percentageformatted", "-") if percentages else item["gradeformatted"]
+        text = BeautifulSoup(str(formatted), "html.parser").get_text(" ", strip=True)
         try:
-            soup = BeautifulSoup(html_content, "html.parser")
-            text = soup.get_text(separator=" ", strip=True)
-            matches = re.findall(r'\d+,\d+', text)
-            if matches:
-                return matches[0]
-            matches_int = re.findall(r'\d+', text)
-            if matches_int:
-                return matches_int[0] + ",0"
+            value = Decimal(
+                text.replace("%", "").replace(",", ".").replace("\xa0", "").replace("\u202f", "").replace(" ", "")
+            )
+        except InvalidOperation:
             return "-"
-        except Exception:
-            return "-"
+        return float(value) if value.is_finite() else "-"
 
     @classmethod
-    def parse_person_table(cls, data, users_params):
-        def to_float_from_comma(x):
-            try:
-                return float(x.replace(",", "."))
-            except:
-                return '-'
-        
-        grades_data = []
-        for person in data:
-            user_id = person["userid"]
-            person_grades = dict(
-                userid=user_id,
-                userfullname=person["userfullname"],
-                activities=[],
-                **users_params[str(user_id)],
+    def build_table(cls, users, usergrades, percentages=False, options=None):
+        """Собрать строки по userid; категории оценок не являются работами."""
+        users_by_id = {user["id"]: user for user in users}
+        rows = []
+        for person in usergrades:
+            user = users_by_id.get(person["userid"], {})
+            row = {
+                "fullname": person["userfullname"],
+                "username": user.get("username", "-"),
+                "email": user.get("email", "-"),
+            }
+            if options and "github" in options:
+                fields = user.get("customfields") or []
+                row["github"] = fields[0].get("value", "-") if fields else "-"
+            row["last_access"] = datetime.datetime.fromtimestamp(user.get("lastcourseaccess", 0)).strftime(
+                "%Y-%m-%d %H:%M:%S"
             )
-            if cls.args.options and "github" in cls.args.options:
-                person_grades["github"] = users_params[str(user_id)]["github"]
-
-            for row in person["tabledata"]:
-                if "leader" in row:
+            for item in person["gradeitems"]:
+                if item["itemtype"] == "category":
                     continue
-                if "itemname" not in row:
-                    continue
+                name = "total" if item["itemtype"] == "course" else item["itemname"]
+                if item.get("cmid"):
+                    name += f" (id={item['cmid']})"
+                if name in row:
+                    raise ValueError(f"Неоднозначное название столбца Moodle: {name}")
+                value = cls.grade_value(item, percentages)
+                row[name] = value
+            rows.append(row)
+        return DataFrame(rows)
 
-                item = row["itemname"]
-                classes = set(item.get("class", "").split())
+    @classmethod
+    def download_table(cls, session, course_id):
+        users = cls.request(session, "core_enrol_get_enrolled_users", courseid=course_id)
+        configs = getattr(cls.args, "activity_config", [])
+        if configs:
+            activities = [config for config in configs if config.get("course_id", int(course_id)) == int(course_id)]
+            if not activities:
+                raise ValueError(f"Для курса {course_id} не выбраны активности")
+            return build_activity_table(users, partial(cls.request, session), int(course_id), activities)
+        grades = cls.request(session, "gradereport_user_get_grade_items", courseid=course_id)
+        if grades.get("warnings"):
+            raise SystemExit(f"Moodle course {course_id}: API вернул предупреждения; выгрузка отменена")
+        return cls.build_table(users, grades["usergrades"], cls.args.percentages, cls.args.options)
 
-                if cls.skip_item_classes & classes:
-                    continue
+    @staticmethod
+    def destination(values, course_index):
+        """Один параметр применяется ко всем курсам; список — по порядку курсов."""
+        if not values:
+            return None
+        if len(values) == 1:
+            return values[0]
+        if course_index >= len(values):
+            raise ValueError("Число параметров назначения не соответствует числу курсов")
+        return values[course_index]
 
-                is_total = cls.level1_class in classes  # level1
+    @classmethod
+    def validate_destinations(cls):
+        if not cls.args.google_token or not cls.args.table_id:
+            return
+        for values in (cls.args.table_id, cls.args.sheet_id, cls.args.sheet_name):
+            if values and len(values) not in (1, len(cls.args.course_id)):
+                raise ValueError("Параметр назначения должен быть один или по одному на каждый курс")
+        targets = set()
+        for index, course_id in enumerate(cls.args.course_id):
+            sheet_id = cls.destination(cls.args.sheet_id, index)
+            sheet = (
+                sheet_id
+                if sheet_id is not None
+                else cls.destination(cls.args.sheet_name, index) or cls.default_sheet_name(course_id)
+            )
+            target = (cls.destination(cls.args.table_id, index), sheet)
+            if target in targets:
+                raise ValueError("Несколько курсов направлены в один лист Google Sheets")
+            targets.add(target)
 
-                if is_total:
-                    activity_name = "total"
-                    activity_id = None
-                    grade_content = row["grade"]["content"]
-                    if grade_content == "-":
-                        grade_content = "0,0"
-                        row["percentage"]["content"] = "0,0 %"
-                    grade = cls.extract_grade_from_html(row["grade"]["content"])
-                    percentage = to_float_from_comma(row["percentage"]["content"].split(" ")[0])
-                    contribution = row["contributiontocoursetotal"]["content"]
-                else:
-                    html_content = item["content"]
-                    soup = BeautifulSoup(html_content, "html.parser")
+    @classmethod
+    def save_table(cls, df, course_id, course_index):
+        csv_path = f"{cls.args.csv_path}_{course_id}.csv"
+        # Локализация нужна только CSV; в Google Sheets передаём настоящие числа.
+        csv_data = df.map(
+            lambda value: (
+                format(Decimal(str(value)), "f").replace(".", ",")
+                if isinstance(value, float) and notna(value)
+                else value
+            )
+        )
+        csv_data.to_csv(
+            csv_path, sep=";", decimal=",", encoding="UTF-8", index=not bool(getattr(cls.args, "activity_config", []))
+        )
+        if cls.args.google_token and cls.args.table_id:
+            sheet_id = cls.destination(cls.args.sheet_id, course_index)
+            sheet_name = None if sheet_id is not None else cls.destination(cls.args.sheet_name, course_index)
+            write_data_to_table(
+                df,
+                cls.args.google_token,
+                cls.destination(cls.args.table_id, course_index),
+                sheet_id=sheet_id,
+                sheet_name=sheet_name or cls.default_sheet_name(course_id),
+                number_columns=None
+                if getattr(cls.args, "activity_config", [])
+                else [
+                    column
+                    for column in df.columns
+                    if column not in {"fullname", "username", "email", "github", "last_access"}
+                ],
+            )
+        if cls.args.yandex_token and cls.args.yandex_path:
+            from utils.yandex_disk import write_sheet_to_file
 
-                    link = soup.find("a", class_="gradeitemheader")
-                    if link:
-                        activity_name = link.get_text(strip=True)
-                        href = link.get("href", "")
-                        match = re.search(r"[?&]id=(\d+)", href)
-                        activity_id = match.group(1) if match else None
-                    else:
-                        title_span = soup.find("span", class_="rowtitle")
-                        activity_name = title_span.get_text(strip=True) if title_span else soup.get_text(strip=True)
-                        activity_id = None
+            write_sheet_to_file(cls.args.yandex_token, cls.args.yandex_path, csv_path, sheet_name="Онлайн-курс")
 
-                    grade = cls.extract_grade_from_html(row["grade"]["content"])
-                    percentage = to_float_from_comma(row["percentage"]["content"].split(" ")[0])
-                    contribution = row["contributiontocoursetotal"]["content"]
+    @classmethod
+    def request(cls, session, function, **params):
+        """Вызвать Moodle REST API, не раскрывая токен в сообщениях об ошибках."""
+        try:
+            response = session.get(
+                f"{cls.args.url.rstrip('/')}/webservice/rest/server.php",
+                params={
+                    "wstoken": cls.args.moodle_token,
+                    "wsfunction": function,
+                    "moodlewsrestformat": "json",
+                    "moodlewssettinglang": "ru",
+                    **params,
+                },
+                # Большой журнал Moodle может формироваться дольше минуты.
+                timeout=(10, None if function == "gradereport_user_get_grade_items" else 60),
+            )
+        except requests.RequestException as error:
+            raise SystemExit(f"Moodle {function}: {type(error).__name__}") from None
+        if response.status_code != 200:
+            raise SystemExit(f"Moodle {function}: HTTP {response.status_code}")
+        try:
+            data = response.json()
+        except ValueError:
+            raise SystemExit(f"Moodle {function}: некорректный JSON") from None
+        if isinstance(data, dict) and ("exception" in data or "errorcode" in data or "message" in data):
+            raise SystemExit(f"Moodle {function}: {data.get('errorcode', 'API error')}")
+        if isinstance(data, dict) and data.get("warnings"):
+            raise SystemExit(f"Moodle {function}: API вернул предупреждения; выгрузка отменена")
+        return data
 
-                person_grades["activities"].append(
-                    {
-                        "activity_name": activity_name,
-                        "activity_id": activity_id,
-                        "grade": grade,
-                        "percentage": percentage,
-                        "contributiontocoursetotal": contribution,
-                    }
-                )
-
-            grades_data.append(person_grades)
-
-        return grades_data
+    @classmethod
+    def default_sheet_name(cls, course_id):
+        prefix = "activities" if getattr(cls.args, "activity_config", []) else "course"
+        return f"{prefix} {course_id}"
 
     @classmethod
     def main(cls):
         cls.args = arg_parser_moodle()
-        for course_id in cls.args.course_id:
-            with requests.Session() as s:
-                # get enrolled users
-                res_users = s.get(
-                    f"{cls.args.url}/webservice/rest/server.php?wstoken={cls.args.moodle_token}"
-                    f"&wsfunction=core_enrol_get_enrolled_users&courseid={course_id}&moodlewsrestformat=json&moodlewssettinglang=ru",
-                    headers=HEADERS,
+        with requests.Session() as session:
+            cls.args.activity_config = resolve_activities(
+                partial(cls.request, session), getattr(cls.args, "activity_config", []), cls.args.course_id
+            )
+            if not cls.args.course_id:
+                if any("course_id" not in config for config in cls.args.activity_config):
+                    raise ValueError("Укажите course_id для активности либо передайте cmid")
+                cls.args.course_id = list(
+                    dict.fromkeys(str(config["course_id"]) for config in cls.args.activity_config)
                 )
-                # check status code
-                if res_users.status_code != 200:
-                    raise SystemExit("Request error, response status code: " + str(res_users.status_code))
-
-                users = json.loads(res_users.text)
-                # check if request is valid
-                if not isinstance(users, list):
-                    raise SystemExit("Error: " + users["message"])
-
-                # save last accessed time for each user
-                users_params = {}
-                for item in users:
-                    users_params[str(item["id"])] = {
-                        "last_access": datetime.datetime.fromtimestamp(item["lastcourseaccess"]).strftime(
-                            "%Y-%m-%d %H:%M:%S"
-                        ),
-                        "username": item.get("username", "-"),
-                        "email": item.get("email", "-"),
-                    }
-                    users_params[str(item["id"])]["github"] = (
-                        item["customfields"][0].get("value", "-") if "customfields" in item else "-"
-                    )
-
-                # get grades
-                res_grades = s.get(
-                    f"{cls.args.url}/webservice/rest/server.php?wstoken={cls.args.moodle_token}"
-                    f"&wsfunction=gradereport_user_get_grades_table&courseid={course_id}&moodlewsrestformat=json&moodlewssettinglang=ru",
-                    headers=HEADERS,
-                )
-
-                # check status code
-                if res_grades.status_code != 200:
-                    raise SystemExit("Request error, response status code: " + str(res_grades.status_code))
-
-                grades = json.loads(res_grades.text)
-
-                # check if request is valid
-                if "message" in grades:
-                    raise SystemExit("Error: " + grades["message"])
-
-                # parse grades data
-                grades_data = cls.parse_person_table(grades["tables"], users_params)
-
-                if len(grades_data) == 0:
-                    print("No solutions in course, nothing to export. Exiting")
-                    return
-
-                # form suitable structure for output to sheets
-                grades_for_table = []
-                grades_type = "grade"
-                if cls.args.percentages:
-                    grades_type = "percentage"
-
-                for item in grades_data:
-                    person_grades = {}
-                    person_grades["fullname"] = item["userfullname"]
-                    person_grades["username"] = item["username"]
-                    person_grades["email"] = item["email"]
-                    if cls.args.options and "github" in cls.args.options:
-                        person_grades["github"] = item["github"]
-                    person_grades["last_access"] = item["last_access"]
-                    for activity in item["activities"]:
-                        item_name = (
-                            f"{activity['activity_name']} (id={activity['activity_id']})"
-                            if activity["activity_id"]
-                            else activity["activity_name"]
-                        )
-                        person_grades[item_name] = activity[grades_type]  # issue #30
-                    grades_for_table.append(person_grades)
-
-                df = DataFrame(grades_for_table)
-
-                # output data to csv file
-                csv_path = f"{cls.args.csv_path}_{course_id}.csv"
-                df.to_csv(csv_path, sep=";", decimal=",", encoding="UTF-8")
-
-                # if cls.args specified write data to sheets document
-                if cls.args.google_token and cls.args.table_id:
-                    for i in range(0, len(cls.args.table_id)):
-                        if cls.args.course_id[i] == course_id:
-                            table_id = cls.args.table_id[i]
-                            break
-                        elif i == len(cls.args.table_id) - 1:
-                            table_id = cls.args.table_id[i]
-
-                    if cls.args.sheet_id:
-                        write_data_to_table(
-                            df,
-                            cls.args.google_token,
-                            table_id,
-                            sheet_id=cls.args.sheet_id[0],
-                        )
-                        print(f"writed to {table_id} {cls.args.sheet_id[0]}")
-                    else:
-                        if cls.args.sheet_name:
-                            for i in range(0, len(cls.args.sheet_name)):
-                                if cls.args.course_id[i] == course_id:
-                                    sheet_name = cls.args.sheet_name[i]
-                                    break
-                                else:
-                                    sheet_name = cls.args.sheet_name[i] + " " + course_id
-                        else:
-                            sheet_name = "course " + course_id
-                        write_data_to_table(df, cls.args.google_token, table_id, sheet_name=sheet_name)
+            cls.validate_destinations()
+            for index, course_id in enumerate(cls.args.course_id):
+                table = cls.download_table(session, course_id)
+                if table.empty and not cls.args.activity_config:
+                    print(f"No students in course {course_id}, skipping")
+                    continue
+                cls.save_table(table, course_id, index)
                 print(f"End exporting for course_id={course_id}")
-
-                # write data to yandex disk
-                if cls.args.yandex_token and cls.args.yandex_path:
-                    # TODO: refactor нadisk
-                    from utils.yandex_disk import write_sheet_to_file
-
-                    write_sheet_to_file(
-                        cls.args.yandex_token,
-                        cls.args.yandex_path,
-                        csv_path,
-                        sheet_name="Онлайн-курс",
-                    )
-
-                    yandex_path = cls.args.yandex_path
-                    print(f"Course {cls.args.course_id} uploaded to table on Disk! Path to the table is: {yandex_path}")
 
 
 if __name__ == "__main__":
