@@ -16,7 +16,7 @@ class TableConfig:
     start_cell: str = "A1"
 
     def is_correct(self):
-        return self.token and self.sheet_id and self.table_id
+        return bool(self.token and self.sheet_id is not None and self.table_id)
 
 
 class BaseExporter(ABC):
@@ -30,7 +30,7 @@ class BaseExporter(ABC):
             start_cell=args.start_cell,
         )
         if not self.tconfig.is_correct():
-            msg = f"Table params aren't set: {self.tconfig}"
+            msg = "Table params aren't set: google_token, table_id and sheet_id are required"
             self.logger.info(msg)
             raise Exception(msg)
 
@@ -56,8 +56,7 @@ class BaseExporter(ABC):
 
     def save_csv_to_file_and_dataframe(self, csv_data: str) -> tuple[str, DataFrame]:
         if csv_data:
-            df = read_csv(StringIO(csv_data))
-            df_data = DataFrame(df.to_dict("records"))
+            df_data = read_csv(StringIO(csv_data))
         else:
             df_data = DataFrame({})
         csv_path = "./results.csv"

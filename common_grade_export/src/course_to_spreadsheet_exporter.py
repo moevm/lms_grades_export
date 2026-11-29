@@ -7,6 +7,7 @@ import sys
 from json import load as json_load
 
 from base_class import BaseGoogleSpreadsheetDataProcessor
+from utils.arg_parser import parse_cmids
 
 logging.config.fileConfig('./logging.conf')
 logger = logging.getLogger(__name__)
@@ -15,7 +16,7 @@ logger = logging.getLogger(__name__)
 class CourseToSpreadsheetExporter(BaseGoogleSpreadsheetDataProcessor):
     def __init__(self, table_id: str, sheet_id: str, google_cred: str, system_cred_path: str):
         super().__init__(table_id, sheet_id, google_cred)
-        self.systems = {"moodle", "dis", "stepik"}
+        self.systems = {"moodle", "dis", "stepik", "wst"}
         self.system_cred = self.validate_system_credentials(self.load_system_creds(system_cred_path))
         self.results = [["subject", "table_link"]]
         self.google_cred_path = google_cred
@@ -26,15 +27,13 @@ class CourseToSpreadsheetExporter(BaseGoogleSpreadsheetDataProcessor):
             return json_load(file)
 
     def validate_system_credentials(self, system_cred: dict) -> dict:
-        # TODO: real validation?
-        if not all(system_cred.values()):
-            # Значения всех систем = None -> не можем ничего выгружать
-            raise ValueError(f"Нет каких-либо валидных данных для систем: {system_cred}")
-        valid_systems = self.systems and set(system_cred.keys())
-        if not valid_systems:
-            # Нет валидных систем -> не можем ничего выгружать
-            raise ValueError(f"Нет валидных систем в данных: {system_cred.keys()}")
-        return {key: system_cred[key] for key in valid_systems}
+        credentials = {key: value for key, value in system_cred.items() if key in self.systems and value}
+        stepik = credentials.get("stepik")
+        if stepik and (not isinstance(stepik, dict) or not all(stepik.get(k) for k in ("client_id", "client_secret"))):
+            credentials.pop("stepik")
+        if not credentials:
+            raise ValueError("Нет учетных данных для поддерживаемых систем")
+        return credentials
 
     def process(self) -> bool:
         control_data = self.get_control_data()
@@ -56,6 +55,9 @@ class CourseToSpreadsheetExporter(BaseGoogleSpreadsheetDataProcessor):
                 try:
                     logger.info(f">>>>> Экспорт для дисциплины {subject}")
                     is_ok = self.process_data(**export_line)
+                    if not is_ok:
+                        logger.error("Не выполнен экспорт дисциплины %s", subject)
+                        self.set_errors_flag()
                     self.results.append(
                         [
                             subject,
@@ -65,7 +67,7 @@ class CourseToSpreadsheetExporter(BaseGoogleSpreadsheetDataProcessor):
                         else [subject, "- (error)"]
                     )
                 except Exception as e:
-                    logger.info(f"!!!!! Ошибка при экспорте дисциплины {subject}: {e}")
+                    logger.error("Ошибка при экспорте дисциплины %s: %s", subject, e)
                     self.results.append([subject, "- (error)"])
                     self.set_errors_flag()
                 finally:
@@ -85,7 +87,7 @@ class CourseToSpreadsheetExporter(BaseGoogleSpreadsheetDataProcessor):
         """
 
         if system not in self.system_cred:
-            raise ValueError(f"Для системы {system} нет валидных данных в {self.system_cred}")
+            raise ValueError(f"Для системы {system} нет валидных учетных данных")
         return self.run_export(system, **export_info)
 
     def run_export(self, system: str, **export_info) -> bool:
@@ -96,7 +98,10 @@ class CourseToSpreadsheetExporter(BaseGoogleSpreadsheetDataProcessor):
             bool: exporter run command returncode == 0
         """
         exporter_run_cmd = self.create_export_cmd(system, **export_info)
-        result = subprocess.run(exporter_run_cmd, stdout=sys.stdout, stderr=sys.stderr)
+        result = subprocess.run(exporter_run_cmd, stdout=sys.stdout, stderr=subprocess.STDOUT)
+        if result.returncode != 0:
+            # Команду не логируем: её аргументы содержат токены.
+            logger.error("Экспортер %s завершился с кодом %s", system, result.returncode)
         return result.returncode == 0
 
     def create_export_cmd(self, system: str, table_id: str, sheet_id: str, **export_info) -> list[str]:
@@ -126,21 +131,29 @@ class CourseToSpreadsheetExporter(BaseGoogleSpreadsheetDataProcessor):
         """
         Формирует системо-зависимую часть команды
         """
-        CMD = {
-            "moodle": [
-                "exporters/moodle_exporter.py",
-                "--moodle_token",
-                self.system_cred["moodle"],
-                "--url",
-                "https://e.moevm.pro",
-                "--csv_path",
-                "grades",
-                "--course_id",
-                main_export_info,
-                "--options",
-                "github",
-            ],
-            "stepik": [
+        if system == "moodle":
+            courses = parse_cmids(main_export_info or "")
+            additional_export_info = (additional_export_info or "").strip()
+            cmids = parse_cmids(additional_export_info) if additional_export_info else []
+            if cmids and len(courses) != 1:
+                raise ValueError("Для выгрузки активностей в строке должен быть указан один курс")
+            return (
+                [
+                    "exporters/moodle_exporter.py",
+                    "--moodle_token",
+                    self.system_cred["moodle"],
+                    "--url",
+                    "https://e.moevm.pro",
+                    "--csv_path",
+                    "activities" if cmids else "grades",
+                    "--options",
+                    "github",
+                ]
+                + ["--course_id", ",".join(map(str, courses))]
+                + (["--cmid", ",".join(map(str, cmids))] if cmids else [])
+            )
+        if system == "stepik":
+            return [
                 "exporters/stepik_exporter.py",
                 "--client_id",
                 self.system_cred["stepik"]["client_id"],
@@ -154,23 +167,24 @@ class CourseToSpreadsheetExporter(BaseGoogleSpreadsheetDataProcessor):
                 main_export_info,
                 "--class_id",
                 additional_export_info,
-            ],
-            "dis": [
+            ]
+        if system == "dis":
+            return [
                 "exporters/dis_exporter.py",
                 "--checker_filter",
                 main_export_info,
                 "--checker_token",
                 self.system_cred["dis"],
-            ],
-            "wst": [
+            ]
+        if system == "wst":
+            return [
                 "exporters/wst_exporter.py",
                 "--wst_filter",
                 main_export_info,
                 "--wst_token",
                 self.system_cred["wst"],
-            ],
-        }
-        return CMD[system]
+            ]
+        raise ValueError(f"Неподдерживаемая система: {system}")
 
 
 def parse_args():

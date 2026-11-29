@@ -1,6 +1,16 @@
 import argparse
 
 
+def parse_cmids(value):
+    try:
+        ids = list(dict.fromkeys(int(part.strip()) for part in value.split(",")))
+    except ValueError:
+        raise ValueError("Ожидаются положительные ID через запятую") from None
+    if not ids or any(item <= 0 for item in ids):
+        raise ValueError("Ожидаются положительные ID через запятую")
+    return ids
+
+
 def arg_parser_dis():
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -90,13 +100,22 @@ def arg_parser_wst():
 
 
 def arg_parser_moodle():
+    from exporters.moodle_activities import parse_activity_config
+
     parser = argparse.ArgumentParser()
+    parser.add_argument("--cmid", type=parse_cmids, help="Course module IDs separated by commas; export without grades")
+    parser.add_argument(
+        "--activity_config",
+        type=parse_activity_config,
+        default=[],
+        help='JSON configuration: {"activities": [{"type": "feedback", "id": 123}]}',
+    )
     parser.add_argument("--moodle_token", type=str, required=True, help="Specify moodle token")
     parser.add_argument("--url", type=str, required=True, help="url of the platform")
     parser.add_argument(
         "--course_id",
         type=lambda s: [i for i in s.split(",")],
-        required=True,
+        required=False,
         help="Id of a course to parse",
     )
     parser.add_argument("--csv_path", type=str, required=True, help="Specify path to output csv file")
@@ -149,6 +168,12 @@ def arg_parser_moodle():
         help="Specify options for column names",
     )
     args = parser.parse_args()
+    if args.cmid is not None:
+        if args.activity_config:
+            parser.error("Передайте --cmid либо --activity_config")
+        args.activity_config = [{"cmid": cmid} for cmid in args.cmid]
+    if not args.course_id and not args.activity_config:
+        parser.error("Для оценок нужен --course_id; для активности достаточно --cmid")
     return args
 
 
